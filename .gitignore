@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.DS_Store
+# 本机迁移说明，含个人路径，不公开
+MIGRATION_*.md
