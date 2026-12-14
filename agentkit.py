@@ -34,6 +34,9 @@ MODELS = {
 }
 # Claude 助理只给读写文件与查资料的工具，不给终端；写权限由权限规则限定在本任务文件夹。
 CLAUDE_TOOLS = "Read,Glob,Grep,Edit,Write,TodoWrite,WebSearch,WebFetch"
+PROMPT_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
+BLOCK_START = "<!-- agentkit:主脑 开始（由 agentkit prompts 生成，手改会被覆盖） -->"
+BLOCK_END = "<!-- agentkit:主脑 结束 -->"
 BRAIN_OPENING = "请先读项目说明，再运行 {agentkit} inbox，用不超过 8 行向我汇报现状，然后等我的指示。"
 UNSENT, RUNNING, REVIEW, PASSED, CHANGES, APPLIED, FAILED = (
     "未派发", "进行中", "待审查", "审查通过", "需修改", "已写回", "失败"
@@ -436,6 +439,17 @@ def diff_tree(base, out, removed=()):
                 yield line
             else:
                 yield line + "\n\\ No newline at end of file\n"
+
+
+def replace_block(text, block):
+    """只替换协作台自己的标记块，文件其余内容原样保留；block 为空时删除该块。"""
+    start, end = text.find(BLOCK_START), text.find(BLOCK_END)
+    if start != -1 and end != -1 and end > start:
+        before, after = text[:start].rstrip("\n"), text[end + len(BLOCK_END):].lstrip("\n")
+    else:
+        before, after = text.rstrip("\n"), ""
+    parts = [part for part in (before, block.strip("\n"), after.rstrip("\n")) if part]
+    return "\n\n".join(parts) + "\n" if parts else ""
 
 
 def agentkit_home():
@@ -1020,6 +1034,40 @@ class AgentKit:
         return template("brain.md", brain=WORKERS[brain], family=FAMILIES[brain], root=self.root,
                         instructions=self.instructions, assistants="\n".join(lines),
                         agentkit=shlex.quote(str(KIT / "bin" / "agentkit")))
+
+    def sync_prompts(self, remove=False):
+        """把主脑说明写进各工具启动时自动读取的提示词文件（AGENTS.md、CLAUDE.md、GEMINI.md）。
+        只动标记块；已用 @ 引用另一个目标文件的文件跳过，避免同一段说明读两遍。"""
+        names = self.config.get("prompt_files", list(PROMPT_FILES))
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise KitError("prompt_files 须为文件名列表")
+        names = [relative_path(name).as_posix() for name in names]
+        block = "" if remove else "\n".join([BLOCK_START, template(
+            "brain_block.md", agentkit=shlex.quote(str(KIT / "bin" / "agentkit"))).strip("\n"), BLOCK_END])
+        results = []
+        with self.locked():
+            for name in names:
+                path = checked_path(self.root, Path(name), "file")
+                text = path.read_text(encoding="utf-8") if path.is_file() else ""
+                imported = [line.strip()[1:].removeprefix("./") for line in text.splitlines()
+                            if line.strip().startswith("@")]
+                if not remove and any(other in imported for other in names if other != name):
+                    results.append((name, "跳过（已引用另一份提示词文件）"))
+                    continue
+                if remove and not path.exists():
+                    results.append((name, "无改动"))
+                    continue
+                updated = replace_block(text, block)
+                if updated == text:
+                    results.append((name, "无改动"))
+                    continue
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with replace_text(path) as stream:
+                    stream.write(updated)
+                results.append((name, "已移除" if remove else ("已更新" if BLOCK_START in text else "已写入")))
+            self.audit("-", "prompts", "remove" if remove else "sync",
+                       *(f"{name}:{state}" for name, state in results))
+        return results
 
     def brain_argv(self, brain, model=None):
         """拉起主脑对话的命令：说明作为系统提示（Claude）或首条消息（Codex、Antigravity）。"""
@@ -2304,6 +2352,8 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("init", help="初始化项目").add_argument("directory")
     commands.add_parser("use", help="记住默认项目，之后在任意目录都能直接运行").add_argument("directory")
+    prompts = commands.add_parser("prompts", help="把主脑说明写进 AGENTS.md、CLAUDE.md、GEMINI.md，任意工具打开即知")
+    prompts.add_argument("--remove", action="store_true", help="移除协作台写入的说明块")
     brain = commands.add_parser("brain", help="让某个模型当主脑，在项目根目录拉起对话")
     brain.add_argument("agent", choices=WORKERS)
     brain.add_argument("--model", help="主脑使用的模型")
@@ -2362,6 +2412,10 @@ def main(argv=None):
             kit.audit("-", "brain", args.agent, args.model or "默认模型")
             os.chdir(kit.root)
             os.execvpe(argv[0], argv, env)
+        if args.action == "prompts":
+            for name, state in kit.sync_prompts(remove=args.remove):
+                print(f"{name}\t{state}")
+            return 0
         if args.action == "new":
             files = [item.strip() for item in args.files.split(",") if item.strip()] if args.files else ()
             print(kit.new(args.name, args.worker, files, args.title, args.body))

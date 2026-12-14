@@ -1556,5 +1556,47 @@ class KitTest(unittest.TestCase):
         refused = subprocess.run([str(entry), "use", str(elsewhere)], env=env, capture_output=True, text=True)
         self.assertNotEqual(refused.returncode, 0)
 
+    # ---- K05：主脑说明同步到各工具的提示词文件 ----
+
+    def test_sync_prompts_only_touches_its_block(self):
+        agents = self.write("AGENTS.md", "# 项目说明\n\n原有规矩\n")
+        claude = self.write("CLAUDE.md", "@AGENTS.md\n")
+        result = dict(self.kit.sync_prompts())
+        self.assertEqual(result, {"AGENTS.md": "已写入", "CLAUDE.md": "跳过（已引用另一份提示词文件）",
+                                  "GEMINI.md": "已写入"})
+        text = agents.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# 项目说明\n\n原有规矩\n\n<!-- agentkit:主脑 开始"))
+        self.assertIn("brain <你的家族", text)
+        self.assertIn("忽略本节", text)
+        self.assertEqual(claude.read_text(encoding="utf-8"), "@AGENTS.md\n")
+        self.assertEqual(dict(self.kit.sync_prompts())["AGENTS.md"], "无改动")
+        agents.write_text(text + "\n后来加的规矩\n", encoding="utf-8")
+        edited = text.replace("brain <你的家族", "旧说明")
+        agents.write_text(edited + "\n后来加的规矩\n", encoding="utf-8")
+        self.assertEqual(dict(self.kit.sync_prompts())["AGENTS.md"], "已更新")
+        refreshed = agents.read_text(encoding="utf-8")
+        self.assertIn("brain <你的家族", refreshed)
+        self.assertTrue(refreshed.endswith("后来加的规矩\n"))
+        self.assertEqual(refreshed.count("agentkit:主脑 开始"), 1)
+        removed = dict(self.kit.sync_prompts(remove=True))
+        self.assertEqual(removed["AGENTS.md"], "已移除")
+        self.assertEqual(agents.read_text(encoding="utf-8"), "# 项目说明\n\n原有规矩\n\n后来加的规矩\n")
+        self.assertEqual(claude.read_text(encoding="utf-8"), "@AGENTS.md\n")
+        self.assertIn("\t-\tprompts\tsync\t", self.audit_text())
+
+    def test_sync_prompts_refuses_symlinks_and_bad_config(self):
+        target = self.write("别处.md", "不该被改\n")
+        (self.root / "GEMINI.md").symlink_to(target)
+        with self.assertRaises(KitError):
+            self.kit.sync_prompts()
+        self.assertEqual(target.read_text(encoding="utf-8"), "不该被改\n")
+        cfg = read_json(self.kit.config_path)
+        for bad in ("AGENTS.md", ["../外面.md"], [1]):
+            with self.subTest(bad=bad):
+                cfg["prompt_files"] = bad
+                write_json(self.kit.config_path, cfg)
+                with self.assertRaises(KitError):
+                    AgentKit.discover(self.root).sync_prompts()
+
 if __name__ == "__main__":
     unittest.main()

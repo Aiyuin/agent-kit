@@ -33,6 +33,8 @@ agentkit brain agy --model claude-opus-5-5-high   # 在 Antigravity 里用指定
 agentkit brain codex --print    # 只打印主脑说明，可贴进任何已开着的对话
 ```
 
+不想记命令时，运行一次 `agentkit prompts`：把一段简短的主脑说明写进项目根目录的 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`（Codex、Claude、Gemini 打开项目时各自自动读取）。之后在任何一家里直接说“你当主脑”即可。只改 `<!-- agentkit:主脑 … -->` 标记之间的内容，其余原样保留；已用 `@AGENTS.md` 引用的文件跳过；协作台派发的执行者会忽略这段；`agentkit prompts --remove` 原样移除。文件清单可用 `agentkit.json` 的 `prompt_files` 改。
+
 `brain` 在项目根目录启动该模型的交互对话，把主脑说明（助理名单、操作命令、规矩）作为系统提示（Claude）或首条消息（Codex、Antigravity）传入。主脑用 `agentkit inbox/new/run/review/fix/apply` 指挥助理，不直接调用其他模型的命令行。主脑会话沿用该 CLI 自己的交互权限，由你在对话里批准。
 
 Claude 当助理时运行 `claude -p --restricted`：不读用户、项目和本地设置文件，没有终端；权限只来自协作台生成的设置，可读整个项目，只能改本任务文件夹（规则写作 `Edit(//路径/**)`，其余拒绝）。需要代理等环境变量时，在 `agentkit.json` 写 `"env": {"claude": {"HTTPS_PROXY": "…"}}`，只作用于该执行者。后台运行要求命令行已登录（`claude auth login`）。
