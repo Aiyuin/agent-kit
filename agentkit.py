@@ -2414,6 +2414,7 @@ def main(argv=None):
             operation.add_argument("--after", metavar="任务", help="排在该任务写回、归档或失败之后再开始")
     commands.add_parser("apply", help="审核后写回").add_argument("name")
     commands.add_parser("status", help="查看状态")
+    commands.add_parser("quota", help="查看各执行者剩余额度与重置时间")
     inbox_cmd = commands.add_parser("inbox", help="查看待处理事项摘要")
     inbox_cmd.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON 格式")
     archive_cmd = commands.add_parser("archive", help="归档或取消归档任务")
@@ -2476,6 +2477,8 @@ def main(argv=None):
             print("已写回")
             if "git" in result:
                 print(result["git"])
+        elif args.action == "quota":
+            print(json.dumps(kit._probe_quotas(), ensure_ascii=False, indent=1))
         elif args.action == "stop":
             kit.stop(args.name)
             print("已请求停止")
