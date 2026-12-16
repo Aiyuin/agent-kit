@@ -21,6 +21,14 @@ agentkit --help
 
 `project_root` 相对配置文件所在目录解析，`agents_dir` 和 `instructions_file` 相对项目根目录解析。`models` 可覆盖执行者的默认模型，`agy_permissions.allow` 与 `deny` 可追加 Antigravity 规则。`language` 当前用 `zh`。从项目下级目录启动时会向上查找配置。若从其他目录启动，把 `--project /完整路径/项目` 放在子命令之前。
 
+## 项目自带模板
+
+在项目的 `agents/templates/` 放同名文件即可替换内置模板：`task.md`（新任务）、`review.md`（交叉审查）、`fix.md`（按审查修复）、`prompt.txt`（执行者启动提示）、`brain.md`、`brain_block.md`。占位符与 `templates/` 里的同名文件一致。没有放的文件沿用内置版本。适合写作、设计等非代码项目换一套任务卡和审查标准。
+
+## 写回后自动 git 提交
+
+`agentkit.json` 里写 `"git_commit": true`，且项目根目录是 git 仓库时，每次写回成功后只把本次写回和移出的文件提交一次，提交信息为“写回 <任务>：<标题>”。项目里其他未提交的改动不受影响。git 失败只记入审计日志，不影响写回本身。
+
 ## 任意模型当主脑
 
 执行者有三家：Codex（OpenAI）、Antigravity（Google）、Claude（Anthropic）。任何一家都可以当主脑，其余两家当助理；审查一律交给与执行者不同家族的模型（首选家族排在前面）。

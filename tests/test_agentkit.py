@@ -458,6 +458,56 @@ class KitTest(unittest.TestCase):
         with self.assertRaisesRegex(Conflict, "已经写回"):
             self.kit.run(name)
 
+    def test_project_templates_override_builtin_ones(self):
+        self.write("agents/templates/task.md", "# {name}　{title}\n写作任务：{worker}\n\n{body}\n")
+        self.write("agents/templates/review.md", "# {name}　审查 {source}\n按小说审稿标准：{worker}\n")
+        task = self.kit.new("T090_章节", "agy", title="第一章", body="写第一章")
+        self.assertIn("写作任务：Antigravity", (task / "task.md").read_text(encoding="utf-8"))
+        self.write("agents/tasks/T090_章节/summary.md", "完成\n")
+        review = self.kit._new("T090R", "codex", title="第一章", review=task)
+        self.assertIn("按小说审稿标准：Codex", (review / "task.md").read_text(encoding="utf-8"))
+        plain = self.kit.new("T091_普通", "codex")
+        self.assertNotIn("{", (plain / "task.md").read_text(encoding="utf-8"))
+
+    def test_apply_commits_written_files_to_git_when_enabled(self):
+        git = ["git", "-C", str(self.root)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "config", "user.email", "t@example.invalid"], check=True)
+        subprocess.run([*git, "config", "user.name", "t"], check=True)
+        self.write("existing.md", "原文\n")
+        self.write("unrelated.md", "别动\n")
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "init"], check=True)
+        self.write("unrelated.md", "未提交的改动\n")
+        cfg = read_json(self.kit.config_path)
+        cfg["git_commit"] = True
+        write_json(self.kit.config_path, cfg)
+        self.kit = AgentKit.discover(self.root)
+        self.write("agents/tasks/T092_章节/task.md", "# T092　写第一章\n执行：Codex\n")
+        self.write("agents/tasks/T092_章节/STATUS", "完成（codex）\n")
+        self.write("agents/tasks/T092_章节/files.txt", "existing.md\n")
+        self.write("agents/tasks/T092_章节/base/existing.md", "原文\n")
+        self.write("agents/tasks/T092_章节/out/existing.md", "新版\n")
+        result = self.kit.apply("T092_章节")
+        self.assertTrue(result["git"].startswith("已提交"), result["git"])
+        log = subprocess.run([*git, "log", "-1", "--format=%s", "--name-only"], check=True,
+                             capture_output=True, text=True).stdout
+        self.assertIn("写回 T092_章节：写第一章", log)
+        self.assertIn("existing.md", log)
+        self.assertNotIn("unrelated.md", log)
+        dirty = subprocess.run([*git, "status", "--porcelain", "--", "unrelated.md"], check=True,
+                               capture_output=True, text=True).stdout
+        self.assertIn("unrelated.md", dirty)
+
+    def test_apply_without_git_commit_setting_returns_no_git_key(self):
+        self.write("existing.md", "原文\n")
+        self.write("agents/tasks/T093_x/task.md", "# T093　x\n")
+        self.write("agents/tasks/T093_x/STATUS", "完成（codex）\n")
+        self.write("agents/tasks/T093_x/files.txt", "existing.md\n")
+        self.write("agents/tasks/T093_x/base/existing.md", "原文\n")
+        self.write("agents/tasks/T093_x/out/existing.md", "新版\n")
+        self.assertNotIn("git", self.kit.apply("T093_x"))
+
     def test_legacy_quota_status_and_folder_worker_fallback(self):
         self.write("agents/tasks/T070A_提案_Codex/task.md", "# T070A　提案\n")
         self.write("agents/tasks/T070A_提案_Codex/STATUS", "额度用完（codex），待重跑\n")
@@ -1509,7 +1559,7 @@ class KitTest(unittest.TestCase):
         self.assertIn(" inbox", brief)
         self.assertIn(str(self.kit.root), brief)
         argv = self.kit.brain_argv("claude", "claude-sonnet-5-5")
-        self.assertEqual(argv[0], str(self.root.parent / "fake-claude"))
+        self.assertEqual(Path(argv[0]).resolve(), (self.root.parent / "fake-claude").resolve())
         self.assertEqual(argv[1:3], ["--append-system-prompt", self.kit.brain_brief("claude")])
         self.assertEqual(argv[3:5], ["--model", "claude-sonnet-5-5"])
         self.assertIn("inbox", argv[-1])

@@ -342,8 +342,14 @@ class Notifier:
             return {"events": [event for event in self.events if event["id"] > after], "last": self.last_id}
 
 
-def template(filename, **values):
-    return (KIT / "templates" / filename).read_text(encoding="utf-8").format(**values)
+def template(filename, override=None, **values):
+    """读取模板：项目的 agents/templates/ 里有同名文件时优先用它（写作等场景可换整套任务与审查模板）。"""
+    source = KIT / "templates" / filename
+    if override is not None:
+        custom = checked_path(override, Path(filename), "file")
+        if custom.is_file():
+            source = custom
+    return source.read_text(encoding="utf-8").format(**values)
 
 
 def title_of(content, name):
@@ -531,6 +537,7 @@ class AgentKit:
                     raise KitError("agents_dir 须在项目内") from None
         self.agents = checked_path(self.root, relative_path(agents.as_posix()), "dir")
         self.tasks = checked_path(self.agents, Path("tasks"), "dir")
+        self.templates = checked_path(self.agents, Path("templates"), "dir")
         self.state = checked_path(self.agents, Path(".agentkit"), "dir")
         self.instructions = checked_path(
             self.root, relative_path(self.config.get("instructions_file", "AGENTS.md")), "file"
@@ -557,6 +564,9 @@ class AgentKit:
         with lock.open("a") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
             yield
+
+    def _template(self, filename, **values):
+        return template(filename, override=self.templates, **values)
 
     def audit(self, name, action, *values):
         path = checked_path(self.agents, Path("log.tsv"), "file")
@@ -767,10 +777,10 @@ class AgentKit:
         metadata = {"worker": worker}
         if review:
             metadata["review_of"] = review.name
-            instruction = template("review.md", name=name, source=review.name,
+            instruction = self._template("review.md", name=name, source=review.name,
                                    title=title, worker=WORKERS[worker], source_dir=review)
         else:
-            instruction = template("task.md", name=name, title=title, worker=WORKERS[worker],
+            instruction = self._template("task.md", name=name, title=title, worker=WORKERS[worker],
                                    body=body.strip() or "## 目标\n\n## 验收")
         self.tasks.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=".new_", dir=self.tasks))
@@ -1031,7 +1041,7 @@ class AgentKit:
             light = models[worker].get("light")
             lines.append(f"- {WORKERS[worker]}（{FAMILIES[worker]}，--worker {worker}）：默认模型 "
                          f"{models[worker]['default']}" + (f"，轻量 {light}" if light else ""))
-        return template("brain.md", brain=WORKERS[brain], family=FAMILIES[brain], root=self.root,
+        return self._template("brain.md", brain=WORKERS[brain], family=FAMILIES[brain], root=self.root,
                         instructions=self.instructions, assistants="\n".join(lines),
                         agentkit=shlex.quote(str(KIT / "bin" / "agentkit")))
 
@@ -1042,7 +1052,7 @@ class AgentKit:
         if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
             raise KitError("prompt_files 须为文件名列表")
         names = [relative_path(name).as_posix() for name in names]
-        block = "" if remove else "\n".join([BLOCK_START, template(
+        block = "" if remove else "\n".join([BLOCK_START, self._template(
             "brain_block.md", agentkit=shlex.quote(str(KIT / "bin" / "agentkit"))).strip("\n"), BLOCK_END])
         results = []
         with self.locked():
@@ -1291,7 +1301,7 @@ class AgentKit:
 
     def _argv(self, folder, record):
         worker = record["worker"]
-        prompt = template("prompt.txt", worker=WORKERS[worker], instructions=self.instructions,
+        prompt = self._template("prompt.txt", worker=WORKERS[worker], instructions=self.instructions,
                           guide=self.agents / "README.md", root=self.root, task_dir=folder)
         binary = self._executable(worker)
         if worker == "codex":
@@ -2084,7 +2094,7 @@ class AgentKit:
                             out_files.append((safe_rel, src_file))
             review_lines = self._display_text(related, "summary.md").splitlines()[1:15]
             excerpt = "\n".join(review_lines).strip() or row["review"]["verdict"]
-            instruction = template(
+            instruction = self._template(
                 "fix.md", name=new_name, source=name, review=related.name,
                 worker=WORKERS[worker], source_dir=folder, review_dir=related, excerpt=excerpt,
             )
@@ -2181,8 +2191,36 @@ class AgentKit:
         write_text(applied, stamp() + "\n")
         self.audit(folder.name, "apply", f"{len(writes)} files", f"{len(moves)} removed")
         self._publish_status(folder, f"已应用（写回 {len(writes)} 个文件）")
-        return {"written": [str(rel) for rel, *_ in writes],
-                "removed": [str(source.relative_to(self.root)) for source, _, _ in moves]}
+        written = [str(rel) for rel, *_ in writes]
+        removed = [str(source.relative_to(self.root)) for source, _, _ in moves]
+        result = {"written": written, "removed": removed}
+        if self.config.get("git_commit") is True:
+            result["git"] = self._git_commit(folder, written + removed)
+        return result
+
+    def _git_commit(self, folder, paths):
+        """写回后把本次写回的文件单独提交（配置 git_commit 为 true 时）。失败只记审计，不影响写回。"""
+        if not paths:
+            return "无改动，未提交"
+        if not (self.root / ".git").exists():
+            return "项目不是 git 仓库，未提交"
+        title = self._display_text(folder, "task.md")
+        message = f"写回 {folder.name}：{title_of(title, folder.name)}" if title else f"写回 {folder.name}"
+        git = ["git", "-C", str(self.root)]
+        try:
+            subprocess.run([*git, "add", "-A", "--", *paths], check=True, capture_output=True, text=True)
+            done = subprocess.run([*git, "commit", "-q", "-m", message, "--", *paths],
+                                  capture_output=True, text=True)
+            if done.returncode != 0:
+                raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
+            head = subprocess.run([*git, "rev-parse", "--short", "HEAD"], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        except (OSError, subprocess.CalledProcessError) as error:
+            detail = clean_text(getattr(error, "stderr", "") or str(error), 200)
+            self.audit(folder.name, "git", "失败", detail)
+            return f"git 提交失败：{detail}"
+        self.audit(folder.name, "git", head)
+        return f"已提交 {head}"
 
     def _commit(self, folder, writes, moves):
         if not writes and not moves:
@@ -2436,6 +2474,8 @@ def main(argv=None):
             for path in result["removed"]:
                 print(f"移出 {path}（保存到 removed/）")
             print("已写回")
+            if "git" in result:
+                print(result["git"])
         elif args.action == "stop":
             kit.stop(args.name)
             print("已请求停止")
